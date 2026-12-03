@@ -12,3 +12,4 @@ work/
 models/*.last.pt
 models/boltnet_v3_ft*
 results/*.cases.jsonl
+web/check/

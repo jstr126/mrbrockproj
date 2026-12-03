@@ -1,0 +1,800 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bolt Sizer</title>
+<style>
+:root {
+  --bg: #f6f7f9; --panel: #ffffff; --ink: #16181d; --muted: #5d6470; --line: #dde1e7;
+  --accent: #2357d9; --ok: #17803d; --warn: #b26b00; --bad: #c0362c; --chip: #eef1f6;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #111317; --panel: #1a1d23; --ink: #e8eaee; --muted: #9aa2ae; --line: #2c3139;
+          --accent: #6f95ff; --ok: #4cc47a; --warn: #f0a640; --bad: #ff6b5e; --chip: #242830; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink);
+       font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+header { padding: 18px 20px 6px; display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: baseline; }
+h1 { font-size: 20px; margin: 0; }
+#status { color: var(--muted); font-size: 13px; }
+.bar { display: flex; flex-wrap: wrap; gap: 8px; padding: 10px 20px 14px; align-items: center; }
+button, select, label.btn {
+  font: inherit; font-size: 14px; padding: 7px 12px; border-radius: 8px; border: 1px solid var(--line);
+  background: var(--panel); color: var(--ink); cursor: pointer; }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button:disabled { opacity: .5; cursor: default; }
+label.toggle { font-size: 13px; color: var(--muted); display: flex; gap: 6px; align-items: center; }
+#grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 460px), 1fr));
+        gap: 14px; padding: 0 20px 24px; }
+.tile { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+.tile-head { display: flex; justify-content: space-between; align-items: center; gap: 8px;
+             padding: 8px 12px; border-bottom: 1px solid var(--line); font-size: 13px; }
+.tile-head .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tile-head button { padding: 3px 8px; font-size: 12px; }
+.views { display: grid; grid-template-columns: 3fr 2fr; background: #000; }
+.views canvas { width: 100%; height: auto; display: block; }
+.result { padding: 10px 12px 12px; }
+.bin { font-size: 18px; font-weight: 650; margin-bottom: 4px; }
+.bin.ok { color: var(--ok); } .bin.review { color: var(--warn); } .bin.reject { color: var(--bad); }
+.bin.none { color: var(--muted); }
+.facts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.chip { background: var(--chip); border-radius: 999px; padding: 2px 9px; font-size: 12px; color: var(--muted); }
+.chip b { color: var(--ink); font-weight: 600; }
+.why { font-size: 12px; color: var(--muted); margin-top: 6px; }
+.empty { padding: 30px 20px; color: var(--muted); }
+.note { padding: 0 20px 20px; font-size: 12px; color: var(--muted); max-width: 900px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Bolt Sizer</h1>
+  <span id="status">Loading model…</span>
+</header>
+<div class="bar">
+  <select id="camSelect" aria-label="Camera"><option value="">Allow camera access first</option></select>
+  <button id="addCam" class="primary" disabled>Add camera</button>
+  <button id="addAll" disabled>Add all cameras</button>
+  <button id="allow">Allow cameras</button>
+  <label class="btn">Test photos…<input id="files" type="file" accept="image/*" multiple hidden></label>
+  <label class="toggle"><input id="smooth" type="checkbox" checked> Smooth live readout</label>
+</div>
+<div id="grid"><div class="empty" id="empty">Add a camera, or open test photos, to start. Each camera
+looks down at a bolt lying flat on the 0.25&Prime; checkerboard.</div></div>
+<p class="note">Runs entirely in this browser; nothing is uploaded. Bins are experimental: the model has not
+met its 99% accuracy target on real bolts, so check anything important by hand. Lens calibration from
+calibrate.py is not applied here.</p>
+
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.min.js"></script>
+<script>
+"use strict";
+const CFG = /*CONFIG*/null;
+const MODEL_B64 = "__MODEL_BASE64__";
+
+// ---------------------------------------------------------------- small maths
+const DIAM_SCALE = 10, LEN_SCALE = 50;
+const argmax = a => a.reduce((b, v, i) => v > a[b] ? i : b, 0);
+const softmax = a => { const m = Math.max(...a), e = a.map(v => Math.exp(v - m)), s = e.reduce((x, y) => x + y);
+                       return e.map(v => v / s); };
+function percentile(values, q) {                   // numpy's default (linear)
+  const v = Float64Array.from(values).sort(), pos = (v.length - 1) * q / 100, lo = Math.floor(pos);
+  return lo + 1 < v.length ? v[lo] + (v[lo + 1] - v[lo]) * (pos - lo) : v[lo];
+}
+function median(values) { return percentile(values, 50); }
+function mulberry32(seed) {
+  return () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+                 t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+}
+function solve(A, b) {                             // Gaussian elimination with pivoting
+  const n = b.length, M = A.map((r, i) => [...r, b[i]]);
+  for (let c = 0; c < n; c++) {
+    let p = c; for (let r = c + 1; r < n; r++) if (Math.abs(M[r][c]) > Math.abs(M[p][c])) p = r;
+    if (Math.abs(M[p][c]) < 1e-12) return null;
+    [M[c], M[p]] = [M[p], M[c]];
+    for (let r = c + 1; r < n; r++) { const f = M[r][c] / M[c][c]; for (let k = c; k <= n; k++) M[r][k] -= f * M[c][k]; }
+  }
+  const x = new Array(n).fill(0);
+  for (let r = n - 1; r >= 0; r--) { let s = M[r][n]; for (let k = r + 1; k < n; k++) s -= M[r][k] * x[k]; x[r] = s / M[r][r]; }
+  return x;
+}
+const matMul = (A, B) => A.map(r => B[0].map((_, j) => r.reduce((s, v, k) => s + v * B[k][j], 0)));
+function matInv3(m) {
+  const [a, b, c] = m[0], [d, e, f] = m[1], [g, h, i] = m[2];
+  const A = e * i - f * h, B = -(d * i - f * g), C = d * h - e * g, det = a * A + b * B + c * C;
+  return [[A / det, -(b * i - c * h) / det, (b * f - c * e) / det],
+          [B / det, (a * i - c * g) / det, -(a * f - c * d) / det],
+          [C / det, -(a * h - b * g) / det, (a * e - b * d) / det]];
+}
+function project(H, x, y) {
+  const w = H[2][0] * x + H[2][1] * y + H[2][2];
+  return [(H[0][0] * x + H[0][1] * y + H[0][2]) / w, (H[1][0] * x + H[1][1] * y + H[1][2]) / w];
+}
+
+// --------------------------------------------------------- images (gray, Float32)
+function grayOf(rgba, w, h) {
+  const g = new Float32Array(w * h);
+  for (let i = 0, j = 0; i < g.length; i++, j += 4) g[i] = 0.299 * rgba[j] + 0.587 * rgba[j + 1] + 0.114 * rgba[j + 2];
+  return g;
+}
+function resizeArea(src, w, h, scale) {
+  const W = Math.round(w * scale), H = Math.round(h * scale), out = new Float32Array(W * H), inv = 1 / scale;
+  for (let y = 0; y < H; y++) {
+    const y0 = Math.floor(y * inv), y1 = Math.min(h, Math.max(y0 + 1, Math.floor((y + 1) * inv)));
+    for (let x = 0; x < W; x++) {
+      const x0 = Math.floor(x * inv), x1 = Math.min(w, Math.max(x0 + 1, Math.floor((x + 1) * inv)));
+      let s = 0; for (let yy = y0; yy < y1; yy++) for (let xx = x0; xx < x1; xx++) s += src[yy * w + xx];
+      out[y * W + x] = s / ((y1 - y0) * (x1 - x0));
+    }
+  }
+  return { data: out, w: W, h: H };
+}
+function blur(src, w, h, sigma) {
+  const r = Math.ceil(3 * sigma), k = [];
+  let s = 0; for (let i = -r; i <= r; i++) { k.push(Math.exp(-i * i / (2 * sigma * sigma))); s += k[k.length - 1]; }
+  for (let i = 0; i < k.length; i++) k[i] /= s;
+  const tmp = new Float32Array(w * h), out = new Float32Array(w * h);
+  const clamp = (v, n) => v < 0 ? -v : v >= n ? 2 * n - v - 2 : v;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    let a = 0; for (let i = -r; i <= r; i++) a += k[i + r] * src[y * w + clamp(x + i, w)]; tmp[y * w + x] = a; }
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    let a = 0; for (let i = -r; i <= r; i++) a += k[i + r] * tmp[clamp(y + i, h) * w + x]; out[y * w + x] = a; }
+  return out;
+}
+function bilinear(img, w, h, x, y) {               // outside the image counts as 0
+  const x0 = Math.floor(x), y0 = Math.floor(y), fx = x - x0, fy = y - y0;
+  const at = (xx, yy) => xx < 0 || yy < 0 || xx >= w || yy >= h ? 0 : img[yy * w + xx];
+  return (at(x0, y0) * (1 - fx) + at(x0 + 1, y0) * fx) * (1 - fy) + (at(x0, y0 + 1) * (1 - fx) + at(x0 + 1, y0 + 1) * fx) * fy;
+}
+
+// ------------------------------------------------------------- board detection
+// Checker corners are saddle points of the image intensity. Find them on a
+// downscaled frame, keep the ones with the 4-sector checker pattern around
+// them, refine at full resolution, then rebuild the grid by walking from
+// neighbour to neighbour (as board.py's _lattice does).
+function saddleCorners(small) {
+  const { w, h } = small, I = blur(small.data, w, h, 1.5), cand = [];
+  const R = new Float32Array(w * h);
+  for (let y = 2; y < h - 2; y++) for (let x = 2; x < w - 2; x++) {
+    const i = y * w + x, ixx = I[i + 1] - 2 * I[i] + I[i - 1], iyy = I[i + w] - 2 * I[i] + I[i - w];
+    const ixy = (I[i + w + 1] - I[i + w - 1] - I[i - w + 1] + I[i - w - 1]) / 4;
+    R[i] = Math.max(0, ixy * ixy - ixx * iyy);
+  }
+  let rmax = 0; for (const v of R) if (v > rmax) rmax = v;
+  const thr = rmax * 0.02, rad = 4, angles = 24;
+  for (let y = 6; y < h - 6; y++) for (let x = 6; x < w - 6; x++) {
+    const i = y * w + x, v = R[i];
+    if (v <= thr) continue;
+    let peak = true;
+    for (let dy = -3; dy <= 3 && peak; dy++) for (let dx = -3; dx <= 3; dx++)
+      if ((dx || dy) && R[i + dy * w + dx] > v) { peak = false; break; }
+    if (!peak) continue;
+    // Ring test: 4 alternating dark/bright sectors, opposite sectors alike.
+    const ring = [];
+    for (let a = 0; a < angles; a++) {
+      const t = 2 * Math.PI * a / angles; ring.push(bilinear(I, w, h, x + rad * Math.cos(t), y + rad * Math.sin(t)));
+    }
+    const lo = Math.min(...ring), hi = Math.max(...ring), mid = (lo + hi) / 2;
+    if (hi - lo < 25) continue;
+    let flips = 0, opposite = 0;
+    for (let a = 0; a < angles; a++) {
+      if ((ring[a] > mid) !== (ring[(a + 1) % angles] > mid)) flips++;
+      opposite += Math.abs(ring[a] - ring[(a + angles / 2) % angles]);
+    }
+    if (flips !== 4 || opposite / angles > 0.35 * (hi - lo)) continue;
+    // Sub-pixel saddle: zero of the local quadratic model.
+    const ix = (I[i + 1] - I[i - 1]) / 2, iy = (I[i + w] - I[i - w]) / 2;
+    const ixx = I[i + 1] - 2 * I[i] + I[i - 1], iyy = I[i + w] - 2 * I[i] + I[i - w];
+    const ixy = (I[i + w + 1] - I[i + w - 1] - I[i - w + 1] + I[i - w - 1]) / 4, det = ixx * iyy - ixy * ixy;
+    let ox = 0, oy = 0;
+    if (Math.abs(det) > 1e-9) { ox = -(iyy * ix - ixy * iy) / det; oy = -(ixx * iy - ixy * ix) / det; }
+    if (Math.abs(ox) > 1 || Math.abs(oy) > 1) { ox = 0; oy = 0; }
+    cand.push([x + ox, y + oy]);
+  }
+  return cand;
+}
+
+function cornerSubPix(gray, w, h, pts, win) {      // OpenCV's gradient-orthogonality refinement
+  return pts.map(([px, py]) => {
+    let x = px, y = py;
+    for (let it = 0; it < 30; it++) {
+      let a = 0, b = 0, c = 0, bx = 0, by = 0;
+      const cx = Math.round(x), cy = Math.round(y);
+      for (let dy = -win; dy <= win; dy++) for (let dx = -win; dx <= win; dx++) {
+        const qx = cx + dx, qy = cy + dy;
+        if (qx < 1 || qy < 1 || qx >= w - 1 || qy >= h - 1) continue;
+        const gx = (gray[qy * w + qx + 1] - gray[qy * w + qx - 1]) / 2, gy = (gray[(qy + 1) * w + qx] - gray[(qy - 1) * w + qx]) / 2;
+        const wt = Math.exp(-(dx * dx + dy * dy) / (win * win));
+        const gxx = wt * gx * gx, gxy = wt * gx * gy, gyy = wt * gy * gy;
+        a += gxx; b += gxy; c += gyy; bx += gxx * qx + gxy * qy; by += gxy * qx + gyy * qy;
+      }
+      const det = a * c - b * b;
+      if (Math.abs(det) < 1e-9) break;
+      const nx = (c * bx - b * by) / det, ny = (a * by - b * bx) / det;
+      const moved = Math.hypot(nx - x, ny - y);
+      if (moved > win) break;
+      x = nx; y = ny;
+      if (moved < 0.01) break;
+    }
+    return [x, y];
+  });
+}
+
+function nearest8(corners) {                       // 8 nearest neighbours of every corner
+  return corners.map(([x, y], i) => {
+    const bd = new Float64Array(8).fill(Infinity), bi = new Int32Array(8).fill(-1);
+    for (let j = 0; j < corners.length; j++) {
+      if (j === i) continue;
+      const dx = corners[j][0] - x, dy = corners[j][1] - y, d = dx * dx + dy * dy;
+      if (d >= bd[7]) continue;
+      let k = 7; while (k > 0 && bd[k - 1] > d) { bd[k] = bd[k - 1]; bi[k] = bi[k - 1]; k--; }
+      bd[k] = d; bi[k] = j;
+    }
+    return Array.from(bi).filter(j => j >= 0);
+  });
+}
+
+function lattice(corners, seed, nn) {
+  const n = corners.length;
+  const sub = (p, q) => [corners[p][0] - corners[q][0], corners[p][1] - corners[q][1]];
+  const u = sub(nn[seed][0], seed);
+  let v = null;
+  for (const k of nn[seed].slice(1)) {
+    const o = sub(k, seed);
+    if (Math.abs(o[0] * u[0] + o[1] * u[1]) < 0.5 * Math.hypot(...u) * Math.hypot(...o)) { v = o; break; }
+  }
+  if (!v) return null;
+  const ij = new Array(n).fill(null), basis = new Array(n).fill(null);
+  ij[seed] = [0, 0]; basis[seed] = [u, v];
+  const queue = [seed];
+  while (queue.length) {
+    const p = queue.pop(), [bu, bv] = basis[p], det = bu[0] * bv[1] - bv[0] * bu[1];
+    if (Math.abs(det) < 1e-9) continue;
+    for (const q of nn[p]) {
+      if (ij[q]) continue;
+      const off = sub(q, p);
+      const x = (off[0] * bv[1] - bv[0] * off[1]) / det, y = (bu[0] * off[1] - off[0] * bu[1]) / det;
+      const sx = Math.round(x), sy = Math.round(y);
+      if (Math.abs(sx) + Math.abs(sy) !== 1 || Math.hypot(x - sx, y - sy) > 0.3) continue;
+      ij[q] = [ij[p][0] + sx, ij[p][1] + sy];
+      const nb = [bu, bv].map(e => e.slice());
+      nb[sx ? 0 : 1] = off.map(o => o * (sx || sy));
+      basis[q] = nb; queue.push(q);
+    }
+  }
+  const keep = []; ij.forEach((v2, i) => { if (v2) keep.push(i); });
+  return keep.length >= 16 ? { keep, ij: keep.map(i => ij[i]) } : null;
+}
+
+function homography(src, dst, ransacThresh, rng) { // src/dst: [[x,y]]; returns 3x3 (src -> dst)
+  const norm = pts => {
+    const mx = pts.reduce((s, p) => s + p[0], 0) / pts.length, my = pts.reduce((s, p) => s + p[1], 0) / pts.length;
+    const d = pts.reduce((s, p) => s + Math.hypot(p[0] - mx, p[1] - my), 0) / pts.length || 1, k = Math.SQRT2 / d;
+    return [[k, 0, -k * mx], [0, k, -k * my], [0, 0, 1]];
+  };
+  const fit = idx => {
+    const Ts = norm(idx.map(i => src[i])), Td = norm(idx.map(i => dst[i]));
+    const AtA = Array.from({ length: 8 }, () => new Array(8).fill(0)), Atb = new Array(8).fill(0);
+    for (const i of idx) {
+      const [x, y] = project(Ts, ...src[i]), [X, Y] = project(Td, ...dst[i]);
+      for (const [row, rhs] of [[[x, y, 1, 0, 0, 0, -X * x, -X * y], X], [[0, 0, 0, x, y, 1, -Y * x, -Y * y], Y]]) {
+        for (let r = 0; r < 8; r++) { Atb[r] += row[r] * rhs; for (let c = 0; c < 8; c++) AtA[r][c] += row[r] * row[c]; }
+      }
+    }
+    const hv = solve(AtA, Atb);
+    if (!hv) return null;
+    const Hn = [[hv[0], hv[1], hv[2]], [hv[3], hv[4], hv[5]], [hv[6], hv[7], 1]];
+    const H = matMul(matMul(matInv3(Td), Hn), Ts);
+    return H.map(r => r.map(v => v / H[2][2]));
+  };
+  const n = src.length, all = [...Array(n).keys()];
+  const err = (H, i) => { const p = project(H, ...src[i]); return Math.hypot(p[0] - dst[i][0], p[1] - dst[i][1]); };
+  let best = null, bestIn = [];
+  for (let it = 0; it < 300; it++) {
+    const pick = new Set(); while (pick.size < 4) pick.add(Math.floor(rng() * n));
+    const H = fit([...pick]);
+    if (!H) continue;
+    const inl = all.filter(i => err(H, i) <= ransacThresh);
+    if (inl.length > bestIn.length) { bestIn = inl; best = H; if (inl.length === n) break; }
+  }
+  if (!best || bestIn.length < 8) return null;
+  const H = fit(bestIn) || best;
+  return H;
+}
+
+function fitStride(gray, w, h, ij, corners, rng) {
+  const mi = [Math.min(...ij.map(p => p[0])), Math.min(...ij.map(p => p[1]))];
+  const g = ij.map(p => [p[0] - mi[0], p[1] - mi[1]]);
+  const mx = [Math.max(...g.map(p => p[0])), Math.max(...g.map(p => p[1]))];
+  const sample = (x, y) => {                       // Gaussian (sigma 1) at one point
+    let s = 0, n = 0; const cx = Math.round(x), cy = Math.round(y);
+    for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) {
+      const qx = cx + dx, qy = cy + dy; if (qx < 0 || qy < 0 || qx >= w || qy >= h) continue;
+      const wt = Math.exp(-(dx * dx + dy * dy) / 2); s += wt * gray[qy * w + qx]; n += wt;
+    }
+    return s / n;
+  };
+  let best = null, bestScore = 1;
+  for (const sx of [1, 2]) for (const sy of [1, 2]) {
+    const plane = g.map(p => [p[0] * sx * CFG.square_mm, p[1] * sy * CFG.square_mm]);
+    const H = homography(plane, corners, 3, rng);
+    if (!H) continue;
+    const vals = [[], []];
+    for (let y = 0; y < mx[1] * sy; y++) for (let x = 0; x < mx[0] * sx; x++) {
+      const [px, py] = project(H, (x + .5) * CFG.square_mm, (y + .5) * CFG.square_mm).map(Math.round);
+      if (px >= 0 && px < w && py >= 0 && py < h) vals[(x + y) % 2].push(sample(px, py));
+    }
+    const allv = vals[0].concat(vals[1]);
+    if (allv.length < 8 || !vals[0].length || !vals[1].length) continue;
+    const mean = a => a.reduce((s, v) => s + v, 0) / a.length, m = mean(allv);
+    const sd = Math.sqrt(mean(allv.map(v => (v - m) ** 2)));
+    const score = Math.abs(mean(vals[0]) - mean(vals[1])) / (sd + 1e-6);
+    if (score > bestScore) { best = plane; bestScore = score; }
+  }
+  return best;
+}
+
+function detectBoard(gray, w, h) {                 // H: board plane (mm) -> image px, or null
+  const rng = mulberry32(0);
+  const scale = Math.min(1, CFG.detect_max_side / Math.max(w, h));
+  const small = scale < 1 ? resizeArea(gray, w, h, scale) : { data: gray, w, h };
+  let pts = saddleCorners(small).map(([x, y]) => [(x + .5) / scale - .5, (y + .5) / scale - .5]);
+  if (pts.length < 16) return null;
+  const win = Math.max(2, Math.round(1 / scale));
+  pts = cornerSubPix(gray, w, h, pts, win);
+  // Seeds nearest the middle first; keep the biggest consistent grid.
+  const mid = [pts.reduce((s, p) => s + p[0], 0) / pts.length, pts.reduce((s, p) => s + p[1], 0) / pts.length];
+  const order = [...pts.keys()].sort((a, b) => Math.hypot(pts[a][0] - mid[0], pts[a][1] - mid[1]) -
+                                               Math.hypot(pts[b][0] - mid[0], pts[b][1] - mid[1]));
+  let lat = null;
+  const nn = nearest8(pts);
+  for (const seed of order.slice(0, 12)) {
+    const L = lattice(pts, seed, nn);
+    if (L && (!lat || L.keep.length > lat.keep.length)) lat = L;
+    if (lat && lat.keep.length > 0.6 * pts.length) break;
+  }
+  if (!lat || lat.keep.length < 20) return null;
+  const corners = lat.keep.map(i => pts[i]);
+  const plane = fitStride(gray, w, h, lat.ij, corners, rng);
+  if (!plane) return null;
+  const H = homography(plane, corners, 2, rng);
+  return H ? { H, corners } : null;
+}
+
+// ------------------------------------------------------------- rectification
+function canvasToPlane(c) {
+  const s = 1 / CFG.px_per_mm, half = CFG.canvas_px / 2 * s;
+  return [[s, 0, c[0] - half], [0, s, c[1] - half], [0, 0, 1]];
+}
+function rectify(rgba, w, h, H) {                  // -> {tensor RGB CHW 0..1, image RGBA, matrix canvas->frame}
+  const c = project(matInv3(H), w / 2, h / 2), M = matMul(H, canvasToPlane(c)), N = CFG.canvas_px;
+  const tensor = new Float32Array(3 * N * N), img = new Uint8ClampedArray(4 * N * N);
+  for (let v = 0; v < N; v++) for (let u = 0; u < N; u++) {
+    const [x, y] = project(M, u, v), x0 = Math.floor(x), y0 = Math.floor(y), fx = x - x0, fy = y - y0, o = v * N + u;
+    for (let ch = 0; ch < 3; ch++) {
+      const at = (xx, yy) => xx < 0 || yy < 0 || xx >= w || yy >= h ? 0 : rgba[(yy * w + xx) * 4 + ch];
+      const val = (at(x0, y0) * (1 - fx) + at(x0 + 1, y0) * fx) * (1 - fy) + (at(x0, y0 + 1) * (1 - fx) + at(x0 + 1, y0 + 1) * fx) * fy;
+      tensor[ch * N * N + o] = Math.round(val) / 255; img[o * 4 + ch] = val;
+    }
+    img[o * 4 + 3] = 255;
+  }
+  return { tensor, img, matrix: M };
+}
+
+// ------------------------------------------------------------- catalog helpers
+function snap(system, d, L) {
+  const S = CFG.systems[system];
+  let t = 0; S.threads.forEach((th, i) => { if (Math.abs(th.diameter_mm - d) < Math.abs(S.threads[t].diameter_mm - d)) t = i; });
+  let l = 0; S.lengths.forEach((v, i) => { if (Math.abs(v - L) < Math.abs(S.lengths[l] - L)) l = i; });
+  return { thread: S.threads[t], length: S.lengths[l], lengthText: S.length_text[l], system };
+}
+const sizeLabel = s => `${s.thread.name} x ${s.lengthText}`;
+function halfStep(system, d, L) {
+  const S = CFG.systems[system], out = [];
+  for (const [values, x] of [[S.threads.map(t => t.diameter_mm), d], [S.lengths, L]]) {
+    const v = [...values].sort((a, b) => a - b);
+    let i = 0; v.forEach((y, j) => { if (Math.abs(y - x) < Math.abs(v[i] - x)) i = j; });
+    const gaps = [i - 1, i + 1].filter(j => j >= 0 && j < v.length).map(j => Math.abs(v[j] - v[i]));
+    out.push(Math.min(...gaps) / 2);
+  }
+  return out;
+}
+function sortBin(r) {
+  const rules = CFG.rules;
+  if (!r.is_bolt) return r.bolt_conf >= rules.min_bolt_conf ? rules.reject_bin : rules.review_bin;
+  if (r.measurement_disagreement || r.outline_missing || r.system_evidence_disagreement) return rules.review_bin;
+  if (r.bolt_conf < rules.min_bolt_conf || r.system_conf < rules.min_system_conf || r.type_conf < rules.min_type_conf)
+    return rules.review_bin;
+  return r.label;
+}
+function decode(size, systemP, typeP, boltP) {
+  if (boltP[1] < .5) { const r = { is_bolt: false, label: "not a bolt", bolt_conf: boltP[0] }; r.bin = sortBin(r); return r; }
+  const d = size[0] * DIAM_SCALE, L = size[1] * LEN_SCALE, system = argmax(systemP), head = argmax(typeP);
+  const s = snap(system, d, L), alt = snap(1 - system, d, L);
+  const r = { is_bolt: true, bolt_conf: boltP[1], label: `${sizeLabel(s)} ${CFG.head_names[head]}`, thread: s.thread.name,
+              diameter_mm: s.thread.diameter_mm, length_mm: s.length, head_type: CFG.head_names[head],
+              system: CFG.systems[system].name, system_conf: systemP[system], type_conf: Math.max(...typeP),
+              measured_diameter_mm: d, measured_length_mm: L, alternative: sizeLabel(alt) };
+  r.bin = sortBin(r); return r;
+}
+
+// --------------------------------------------------------- outline measurement
+function crossings(values, threshold = .5) {
+  let lo = -1, hi = -1;
+  values.forEach((v, i) => { if (v >= threshold) { if (lo < 0) lo = i; hi = i; } });
+  if (lo < 0) return null;
+  let left = lo - .5, right = hi + .5;
+  if (lo > 0) left = lo - 1 + (threshold - values[lo - 1]) / Math.max(values[lo] - values[lo - 1], 1e-8);
+  if (hi + 1 < values.length) right = hi + (values[hi] - threshold) / Math.max(values[hi] - values[hi + 1], 1e-8);
+  return [left, right];
+}
+function outlineSize(prob, head) {                 // prob: [bg, head, shank] Float32Array(256*256) each
+  const S = 256, N = S * S, fg = new Float32Array(N);
+  for (let i = 0; i < N; i++) fg[i] = prob[1][i] + prob[2][i];
+  // Largest 8-connected component of fg >= 0.5.
+  const lab = new Int32Array(N); let best = 0, bestArea = 0, total = 0, next = 0;
+  for (let i = 0; i < N; i++) {
+    if (fg[i] < .5) continue; total++;
+    if (lab[i]) continue;
+    const id = ++next, stack = [i]; lab[i] = id; let area = 0;
+    while (stack.length) {
+      const p = stack.pop(), px = p % S, py = (p - px) / S; area++;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const qx = px + dx, qy = py + dy, q = qy * S + qx;
+        if (qx >= 0 && qy >= 0 && qx < S && qy < S && !lab[q] && fg[q] >= .5) { lab[q] = id; stack.push(q); }
+      }
+    }
+    if (area > bestArea) { bestArea = area; best = id; }
+  }
+  if (!best || bestArea < 20 || bestArea < .6 * total) return null;
+  let xmin = S, ymin = S, xmax = 0, ymax = 0, qsum = 0;
+  for (let i = 0; i < N; i++) if (lab[i] === best) {
+    const x = i % S, y = (i - x) / S; xmin = Math.min(xmin, x); xmax = Math.max(xmax, x);
+    ymin = Math.min(ymin, y); ymax = Math.max(ymax, y); qsum += fg[i];
+  }
+  if (Math.min(xmin, ymin) < 2 || Math.max(xmax, ymax) > 253) return null;
+  const support = new Uint8Array(N);               // 5x5 dilation
+  for (let i = 0; i < N; i++) if (lab[i] === best) {
+    const x = i % S, y = (i - x) / S;
+    for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) {
+      const qx = x + dx, qy = y + dy; if (qx >= 0 && qy >= 0 && qx < S && qy < S) support[qy * S + qx] = 1;
+    }
+  }
+  const wmean = wf => { let s = 0, sx = 0, sy = 0;
+    for (let i = 0; i < N; i++) { const wt = wf(i); if (!wt) continue; s += wt; sx += wt * (i % S); sy += wt * Math.floor(i / S); }
+    return [sx / s, sy / s, s]; };
+  const [cx, cy, wsum] = wmean(i => fg[i] * support[i]);
+  let cxx = 0, cxy = 0, cyy = 0;
+  for (let i = 0; i < N; i++) { const wt = fg[i] * support[i]; if (!wt) continue;
+    const dx = i % S - cx, dy = Math.floor(i / S) - cy; cxx += wt * dx * dx; cxy += wt * dx * dy; cyy += wt * dy * dy; }
+  cxx /= wsum; cxy /= wsum; cyy /= wsum;
+  const tr = cxx + cyy, disc = Math.sqrt(Math.max(0, (cxx - cyy) ** 2 / 4 + cxy * cxy));
+  const e1 = tr / 2 + disc, e0 = tr / 2 - disc;
+  let axis = Math.abs(cxy) > 1e-12 ? [e1 - cyy, cxy] : (cxx >= cyy ? [1, 0] : [0, 1]);
+  const an = Math.hypot(...axis); axis = [axis[0] / an, axis[1] / an];
+  const [hx, hy, hs] = wmean(i => prob[1][i] * support[i]), [sx, sy, ss] = wmean(i => prob[2][i] * support[i]);
+  if (hs < 2 || ss < 8 || e1 < 1.2 * e0) return null;
+  if ((sx - hx) * axis[0] + (sy - hy) * axis[1] < 0) axis = [-axis[0], -axis[1]];
+  const perp = [-axis[1], axis[0]];
+  let tmin = Infinity, tmax = -Infinity, smin = Infinity, smax = -Infinity;
+  for (let i = 0; i < N; i++) if (lab[i] === best) {
+    const dx = i % S - cx, dy = Math.floor(i / S) - cy, t = dx * axis[0] + dy * axis[1], s = dx * perp[0] + dy * perp[1];
+    tmin = Math.min(tmin, t); tmax = Math.max(tmax, t); smin = Math.min(smin, s); smax = Math.max(smax, s);
+  }
+  const dt = .5, arange = (a, b) => { const n = Math.ceil((b - a) / dt), o = []; for (let k = 0; k < n; k++) o.push(a + k * dt); return o; };
+  const ts = arange(Math.floor(tmin) - 3, Math.ceil(tmax) + 3), ssr = arange(Math.floor(smin) - 3, Math.ceil(smax) + 3);
+  const masked = [1, 2].map(k => { const m = new Float32Array(N); for (let i = 0; i < N; i++) m[i] = prob[k][i] * support[i]; return m; });
+  const maps = masked.map(m => ts.map(t => ssr.map(s => bilinear(m, S, S, cx + t * axis[0] + s * perp[0], cy + t * axis[1] + s * perp[1]))));
+  const shankB = crossings(maps[1].map(r => Math.max(...r)));
+  const totalB = crossings(maps[0].map((r, i) => Math.max(...r.map((v, j) => v + maps[1][i][j]))));
+  if (!shankB || !totalB) return null;
+  const start = ts[0] + dt * shankB[0], tip = ts[0] + dt * shankB[1], overall = ts[0] + dt * totalB[0];
+  const length = tip - (head === "flat" ? overall : start), widths = [];
+  ts.forEach((t, i) => {
+    if (t > start + .25 * (tip - start) && t < tip - .10 * (tip - start)) {
+      const b = crossings(maps[1][i]); if (b) widths.push((b[1] - b[0]) * dt);
+    }
+  });
+  if (widths.length < 5 || length < 4) return null;
+  const scale = 2 / CFG.px_per_mm;
+  return { diameter_mm: percentile(widths, 90) * scale, length_mm: length * scale, centre: [cx * 2 + .5, cy * 2 + .5],
+           axis, shank_start_px: start * 2, tip_px: tip * 2, quality: qsum / bestArea };
+}
+
+// ------------------------------------------------------------- thread pitch
+function rfftPower(signal, n) {                    // |FFT|^2 for bins 0..n/2 (radix 2)
+  const re = new Float64Array(n), im = new Float64Array(n); re.set(signal);
+  for (let i = 1, j = 0; i < n; i++) { let bit = n >> 1; for (; j & bit; bit >>= 1) j ^= bit; j ^= bit;
+    if (i < j) { [re[i], re[j]] = [re[j], re[i]]; } }
+  for (let len = 2; len <= n; len <<= 1) {
+    const ang = -2 * Math.PI / len, wr = Math.cos(ang), wi = Math.sin(ang);
+    for (let i = 0; i < n; i += len) { let cr = 1, ci = 0;
+      for (let k = 0; k < len / 2; k++) {
+        const a = i + k, b = a + len / 2, tr = re[b] * cr - im[b] * ci, ti = re[b] * ci + im[b] * cr;
+        re[b] = re[a] - tr; im[b] = im[a] - ti; re[a] += tr; im[a] += ti;
+        const nr = cr * wr - ci * wi; ci = cr * wi + ci * wr; cr = nr;
+      } }
+  }
+  const out = new Float64Array(n / 2 + 1); for (let k = 0; k <= n / 2; k++) out[k] = re[k] * re[k] + im[k] * im[k];
+  return out;
+}
+function threadPitch(gray, w, h, M, g, shankProb) {
+  const d = g.diameter_mm, ppm = CFG.px_per_mm;
+  const choices = [0, 1].map(s => CFG.systems[s].threads.reduce((a, t) => Math.abs(t.diameter_mm - d) < Math.abs(a.diameter_mm - d) ? t : a));
+  const pitches = choices.map(t => t.pitch_mm), pmax = Math.max(...pitches), pmin = Math.min(...pitches);
+  if (choices.some(t => Math.abs(t.diameter_mm - d) > Math.max(.7, .12 * d))) return null;
+  const [cx, cy] = g.centre, ax = g.axis;
+  let start = g.shank_start_px, end = g.tip_px;
+  start = start + .45 * (end - start);
+  end -= Math.min(d * ppm * .35, (end - start) * .1);
+  const span = (end - start) / ppm;
+  if (span < 6 * pmax) return null;
+  const at = t => [cx + t * ax[0], cy + t * ax[1]];
+  const ends = [start, (start + end) / 2, end].map(t => project(M, ...at(t)));
+  const density = [0, 1].map(i => Math.hypot(ends[i + 1][0] - ends[i][0], ends[i + 1][1] - ends[i][1]) / (span / 2));
+  if (Math.min(...density) * pmin < 3.5) return null;
+  const count = Math.ceil(span * Math.max(...density)) + 1;
+  if (count < 32 || count > 4096) return null;
+  const ts = Array.from({ length: count }, (_, k) => start + (end - start) * k / (count - 1));
+  const perp = [-ax[1], ax[0]];
+  let lines = [-.30, -.15, 0, .15, .30].map(o => ts.map(t => [cx + t * ax[0] + o * d * ppm * perp[0], cy + t * ax[1] + o * d * ppm * perp[1]]));
+  lines = lines.filter(pts => pts.filter(([x, y]) => bilinear(shankProb, 256, 256, (x - .5) / 2, (y - .5) / 2) >= .7).length / count >= .85);
+  if (lines.length < 3) return null;
+  const native = lines.map(pts => pts.map(p => project(M, ...p)));
+  if (native.some(pts => pts.some(([x, y]) => x < 1 || y < 1 || x >= w - 2 || y >= h - 2))) return null;
+  const xs = ts.map((_, k) => -1 + 2 * k / (count - 1)), sxx = xs.reduce((s, x) => s + x * x, 0);
+  const signals = native.map(pts => {
+    const v = pts.map(([x, y]) => bilinear(gray, w, h, x, y)), m = v.reduce((s, a) => s + a, 0) / count;
+    const slope = v.reduce((s, a, k) => s + a * xs[k], 0) / sxx;
+    return v.map((a, k) => a - m - slope * xs[k]);
+  });
+  const stds = signals.map(v => Math.sqrt(v.reduce((s, a) => s + a * a, 0) / count));
+  if (median(stds) < 2) return null;
+  const fftN = 1 << Math.ceil(Math.log2(count * 4)), hann = ts.map((_, k) => .5 - .5 * Math.cos(2 * Math.PI * k / (count - 1)));
+  const spacing = span / (count - 1), freq = Array.from({ length: fftN / 2 + 1 }, (_, k) => k / (fftN * spacing));
+  const inBand = freq.map(f => f > .3 && f < 2.8);
+  const powers = signals.map(v => { const p = rfftPower(v.map((a, k) => a * hann[k]), fftN);
+    let e = 0; p.forEach((x, k) => { if (inBand[k]) e += x; }); return p.map(x => x / Math.max(e, 1e-12)); });
+  const power = freq.map((_, k) => median(powers.map(p => p[k])));
+  const ids = freq.map((f, k) => f >= .75 / pmax && f <= 1.25 / pmin ? k : -1).filter(k => k >= 0);
+  if (ids.length < 3) return null;
+  let peak = ids[0]; for (const k of ids) if (power[k] > power[peak]) peak = k;
+  if (peak === ids[0] || peak === ids[ids.length - 1]) return null;
+  const lp = [-1, 0, 1].map(o => Math.log(power[peak + o] + 1e-12));
+  const off = .5 * (lp[0] - lp[2]) / (lp[0] - 2 * lp[1] + lp[2] + 1e-12);
+  const period = 1 / ((peak + Math.max(-.5, Math.min(.5, off))) / (fftN * spacing));
+  const errors = pitches.map(p => Math.abs(p - period) / p), winner = errors[0] <= errors[1] ? 0 : 1;
+  let lobe = 0, bandSum = 0;
+  freq.forEach((f, k) => { if (Math.abs(f - freq[peak]) < 1.25 / span) lobe += power[k]; if (inBand[k]) bandSum += power[k]; });
+  const strength = lobe / Math.max(bandSum, 1e-12), separation = Math.abs(1 / pitches[0] - 1 / pitches[1]) * span;
+  const strong = strength >= .35 && errors[winner] < .07 && errors[1 - winner] - errors[winner] > .05 && separation > 1.5;
+  return { pitch_mm: period, strength, system: strong ? winner : null };
+}
+
+// -------------------------------------------------------------- full decode
+function standardEvidence(size, systemP, p) {
+  const scales = [p.diameter_sigma, p.length_sigma], costs = [0, 1].map(s => {
+    const n = snap(s, size[0], size[1]), r = [(size[0] - n.thread.diameter_mm) / scales[0], (size[1] - n.length) / scales[1]];
+    return r[0] * r[0] + r[1] * r[1] - p.prior_weight * Math.log(Math.max(systemP[s], 1e-8));
+  });
+  const probs = softmax(costs.map(c => -c));
+  return [probs, { network_system: argmax(systemP), selected_system: argmax(probs), costs }];
+}
+function decodeRaw(raw, gray, w, h, M) {
+  let [size, systemP, typeP, boltP, mask] = raw;
+  const cal = CFG.calibration;
+  if (boltP[1] < .5) return decode(size, systemP, typeP, boltP);
+  const head = CFG.head_types[argmax(typeP)], g = outlineSize(mask, head);
+  if (!g) { const r = decode(size, systemP, typeP, boltP); r.outline_missing = true; r.bin = sortBin(r); return r; }
+  let reg = [size[0] * DIAM_SCALE, size[1] * LEN_SCALE], geo = [g.diameter_mm, g.length_mm], fused = reg;
+  if (cal) {
+    const rg = cal.regression_gain || [1, 1], ro = cal.regression_offset || [0, 0], fw = cal.fusion_weights || [.8, .8];
+    reg = reg.map((v, i) => v * rg[i] + ro[i]); geo = geo.map((v, i) => v * cal.gain[i] + cal.offset[i]);
+    fused = geo.map((v, i) => fw[i] * v + (1 - fw[i]) * reg[i]);
+  }
+  const pitch = threadPitch(gray, w, h, M, { ...g, diameter_mm: fused[0] }, mask[2]);
+  let evidence = null, networkP = systemP;
+  if (pitch && pitch.system !== null) { systemP = [.05, .05]; systemP[pitch.system] = .95; }
+  else if (cal && cal.standard_evidence) [systemP, evidence] = standardEvidence(fused, systemP, cal.standard_evidence);
+  const r = decode([fused[0] / DIAM_SCALE, fused[1] / LEN_SCALE], systemP, typeP, boltP);
+  if (evidence) {
+    r.system_evidence_disagreement = evidence.network_system !== evidence.selected_system;
+    r.system_conf = Math.min(r.system_conf, networkP[evidence.selected_system]);
+  }
+  if (!cal) r.outline_missing = true;
+  else {
+    const steps = halfStep(argmax(systemP), ...fused);
+    r.measurement_disagreement = geo.some((v, i) => Math.abs(v - reg[i]) / steps[i] > 1);
+  }
+  r.outline = g; r.outline_diameter_mm = geo[0]; r.outline_length_mm = geo[1];
+  r.regression_diameter_mm = reg[0]; r.regression_length_mm = reg[1]; if (pitch) r.pitch = pitch;
+  r.bin = sortBin(r);
+  return r;
+}
+
+// ------------------------------------------------------------------ network
+let session = null;
+async function loadModel() {
+  ort.env.wasm.numThreads = 1;                     // no cross-origin isolation needed
+  ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/";
+  const bytes = Uint8Array.from(atob(MODEL_B64), c => c.charCodeAt(0));
+  session = await ort.InferenceSession.create(bytes, { executionProviders: ["wasm"], graphOptimizationLevel: "all" });
+}
+let queue = Promise.resolve();                     // one inference at a time across cameras
+function runNetwork(tensor) {
+  const job = queue.then(async () => {
+    const out = await session.run({ canvas: new ort.Tensor("float32", tensor, [1, 3, CFG.canvas_px, CFG.canvas_px]) });
+    const z = out.mask.data, S = 256 * 256, prob = [0, 1, 2].map(() => new Float32Array(S));
+    for (let i = 0; i < S; i++) {
+      const a = z[i], b = z[S + i], c = z[2 * S + i], m = Math.max(a, b, c);
+      const ea = Math.exp(a - m), eb = Math.exp(b - m), ec = Math.exp(c - m), s = ea + eb + ec;
+      prob[0][i] = ea / s; prob[1][i] = eb / s; prob[2][i] = ec / s;
+    }
+    return [Array.from(out.size.data), softmax(Array.from(out.system.data)), softmax(Array.from(out.type.data)),
+            softmax(Array.from(out.bolt.data)), prob];
+  });
+  queue = job.catch(() => {});
+  return job;
+}
+
+// One frame through the whole pipeline.
+async function analyse(rgba, w, h, smoother) {
+  const t0 = performance.now(), gray = grayOf(rgba, w, h), board = detectBoard(gray, w, h), t1 = performance.now();
+  if (!board) return { board: null, ms: { detect: t1 - t0, total: t1 - t0 } };
+  const rect = rectify(rgba, w, h, board.H), t2 = performance.now();
+  let raw = await runNetwork(rect.tensor);
+  const t3 = performance.now();
+  if (smoother) raw = smoother(raw);
+  const result = decodeRaw(raw, gray, w, h, rect.matrix), t4 = performance.now();
+  return { board, rect, raw, result,
+           ms: { detect: t1 - t0, rectify: t2 - t1, network: t3 - t2, measure: t4 - t3, total: t4 - t0 } };
+}
+function makeSmoother(n = 8) {
+  const buf = [];
+  const fn = raw => {
+    buf.push(raw.slice(0, 4)); if (buf.length > n) buf.shift();
+    const mean = i => raw[i].map((_, k) => buf.reduce((s, r) => s + r[i][k], 0) / buf.length);
+    return [mean(0), mean(1), mean(2), mean(3), raw[4]];   // outline stays per frame
+  };
+  fn.reset = () => { buf.length = 0; };
+  return fn;
+}
+
+// ----------------------------------------------------------------------- UI
+const grid = document.getElementById("grid"), statusEl = document.getElementById("status");
+const camSelect = document.getElementById("camSelect");
+const tiles = new Set();
+
+function makeTile(title) {
+  document.getElementById("empty")?.remove();
+  const el = document.createElement("div"); el.className = "tile";
+  el.innerHTML = `<div class="tile-head"><span class="name"></span><span><span class="fps chip"></span>
+    <button class="close">Remove</button></span></div>
+    <div class="views"><canvas class="frame"></canvas><canvas class="canvas" width="512" height="512"></canvas></div>
+    <div class="result"><div class="bin none">Waiting…</div><div class="facts"></div><div class="why"></div></div>`;
+  el.querySelector(".name").textContent = title;
+  grid.appendChild(el);
+  return el;
+}
+function show(tile, frameSrc, w, h, a) {
+  const fc = tile.querySelector(".frame"), cc = tile.querySelector(".canvas");
+  fc.width = w; fc.height = h;
+  const fx = fc.getContext("2d"); fx.drawImage(frameSrc, 0, 0, w, h);
+  const binEl = tile.querySelector(".bin"), facts = tile.querySelector(".facts"), why = tile.querySelector(".why");
+  const cx = cc.getContext("2d");
+  if (!a.board) {
+    cx.fillStyle = "#000"; cx.fillRect(0, 0, 512, 512);
+    binEl.className = "bin none"; binEl.textContent = "No checkerboard in view";
+    facts.innerHTML = ""; why.textContent = "Keep at least a 5×5 patch of squares visible around the bolt.";
+    return;
+  }
+  fx.fillStyle = "#2ee6a0";
+  const dot = Math.max(2, w / 400);
+  for (const [x, y] of a.board.corners) fx.fillRect(x - dot / 2, y - dot / 2, dot, dot);
+  cx.putImageData(new ImageData(a.rect.img, 512, 512), 0, 0);
+  const prob = a.raw[4], ov = cx.getImageData(0, 0, 512, 512);
+  for (let v = 0; v < 512; v++) for (let u = 0; u < 512; u++) {
+    const i = (v >> 1) * 256 + (u >> 1), o = (v * 512 + u) * 4;
+    if (prob[1][i] > .5) { ov.data[o] = ov.data[o] * .45 + 140; ov.data[o + 1] *= .45; ov.data[o + 2] *= .45; }
+    else if (prob[2][i] > .5) { ov.data[o] *= .45; ov.data[o + 1] = ov.data[o + 1] * .45 + 140; ov.data[o + 2] *= .45; }
+  }
+  cx.putImageData(ov, 0, 0);
+  const r = a.result, rules = CFG.rules;
+  binEl.className = "bin " + (r.bin === rules.reject_bin ? "reject" : r.bin === rules.review_bin ? "review" : "ok");
+  binEl.textContent = r.bin;
+  const chip = (k, v) => `<span class="chip">${k} <b>${v}</b></span>`, pct = v => `${Math.round(100 * v)}%`;
+  if (r.is_bolt) {
+    facts.innerHTML = chip("Best guess", r.label) +
+      chip("Measured", `${r.measured_diameter_mm.toFixed(2)} × ${r.measured_length_mm.toFixed(1)} mm`) +
+      chip("Bolt", pct(r.bolt_conf)) + chip(r.system, pct(r.system_conf)) + chip("Head", pct(r.type_conf)) +
+      (r.pitch && r.pitch.system !== null ? chip("Pitch", `${r.pitch.pitch_mm.toFixed(2)} mm`) : "") +
+      chip("Time", `${Math.round(a.ms.total)} ms`);
+    const reasons = [];
+    if (r.bin === rules.review_bin) {
+      if (r.outline_missing) reasons.push("outline not measurable");
+      if (r.measurement_disagreement) reasons.push("outline and network disagree on size");
+      if (r.system_evidence_disagreement) reasons.push("metric/imperial evidence conflicts");
+      if (r.bolt_conf < rules.min_bolt_conf) reasons.push("unsure it is a bolt");
+      if (r.system_conf < rules.min_system_conf) reasons.push("unsure metric vs imperial");
+      if (r.type_conf < rules.min_type_conf) reasons.push("unsure of head type");
+    }
+    why.textContent = reasons.length ? "Review because: " + reasons.join(", ") + "." : `Alternative: ${r.alternative}`;
+  } else {
+    facts.innerHTML = chip("Not a bolt", pct(r.bolt_conf)) + chip("Time", `${Math.round(a.ms.total)} ms`);
+    why.textContent = "";
+  }
+}
+
+async function addCamera(deviceId, label) {
+  const stream = await navigator.mediaDevices.getUserMedia({
+    video: { deviceId: { exact: deviceId }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
+  const video = document.createElement("video"); video.muted = true; video.playsInline = true; video.srcObject = stream;
+  await video.play();
+  const tile = makeTile(label), work = document.createElement("canvas"), wctx = work.getContext("2d", { willReadFrequently: true });
+  const state = { alive: true, smoother: makeSmoother() };
+  tiles.add(state);
+  tile.querySelector(".close").onclick = () => { state.alive = false; stream.getTracks().forEach(t => t.stop()); tile.remove(); tiles.delete(state); };
+  let last = performance.now();
+  (async function loop() {
+    while (state.alive) {
+      const w = video.videoWidth, h = video.videoHeight;
+      if (!w) { await new Promise(r => setTimeout(r, 50)); continue; }
+      work.width = w; work.height = h; wctx.drawImage(video, 0, 0, w, h);
+      const rgba = wctx.getImageData(0, 0, w, h).data;
+      const useSmooth = document.getElementById("smooth").checked;
+      const a = await analyse(rgba, w, h, useSmooth ? state.smoother : null);
+      if (!a.board || !a.result?.is_bolt) state.smoother.reset();
+      if (!state.alive) break;
+      show(tile, work, w, h, a);
+      const now = performance.now(); tile.querySelector(".fps").textContent = `${(1000 / (now - last)).toFixed(1)} fps`; last = now;
+      await new Promise(r => requestAnimationFrame(r));
+    }
+  })();
+}
+
+async function listCameras() {
+  const devices = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === "videoinput");
+  camSelect.innerHTML = devices.length ? "" : `<option value="">No cameras found</option>`;
+  devices.forEach((d, i) => { const o = document.createElement("option"); o.value = d.deviceId;
+    o.textContent = d.label || `Camera ${i + 1}`; camSelect.appendChild(o); });
+  const ok = devices.length > 0 && !!session;
+  document.getElementById("addCam").disabled = !ok; document.getElementById("addAll").disabled = !ok;
+  return devices;
+}
+document.getElementById("allow").onclick = async () => {
+  try { const s = await navigator.mediaDevices.getUserMedia({ video: true }); s.getTracks().forEach(t => t.stop()); }
+  catch (e) { statusEl.textContent = "Camera access was blocked: " + e.message; return; }
+  await listCameras();
+};
+document.getElementById("addCam").onclick = () => {
+  const o = camSelect.selectedOptions[0];
+  if (o && o.value) addCamera(o.value, o.textContent).catch(e => alert("Could not open camera: " + e.message));
+};
+document.getElementById("addAll").onclick = async () => {
+  for (const d of await listCameras())
+    await addCamera(d.deviceId, d.label || "Camera").catch(e => alert(`Could not open ${d.label}: ${e.message}`));
+};
+document.getElementById("files").onchange = async e => {
+  for (const file of e.target.files) {
+    const img = await createImageBitmap(file), w = img.width, h = img.height;
+    const work = document.createElement("canvas"); work.width = w; work.height = h;
+    const ctx = work.getContext("2d"); ctx.drawImage(img, 0, 0);
+    const tile = makeTile(file.name);
+    tile.querySelector(".close").onclick = () => tile.remove();
+    const a = await analyse(ctx.getImageData(0, 0, w, h).data, w, h, null);
+    show(tile, work, w, h, a);
+    tile.querySelector(".fps").textContent = `${Math.round(a.ms.total)} ms`;
+  }
+  e.target.value = "";
+};
+navigator.mediaDevices?.addEventListener?.("devicechange", () => listCameras());
+
+loadModel().then(async () => {
+  statusEl.textContent = `Model ${CFG.model} ready · ${CFG.systems[0].threads.length + CFG.systems[1].threads.length} thread sizes · ${CFG.head_types.length} head types`;
+  if (navigator.mediaDevices) await listCameras().catch(() => {});
+}).catch(e => { statusEl.textContent = "Model failed to load: " + e.message; });
+// Exposed for automated checks.
+window.boltSizer = { analyse, detectBoard, grayOf, ready: () => !!session };
+</script>
+</body>
+</html>
