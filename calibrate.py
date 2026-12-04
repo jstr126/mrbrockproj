@@ -5,7 +5,7 @@ Live:   python calibrate.py --camera 0        (SPACE = grab view, C = compute, Q
         python calibrate.py --picamera
 Files:  python calibrate.py --images "calib/*.jpg"
 
-Show the board WITHOUT a bolt, filling most of the frame, from ~15 different
+Show the board WITHOUT a part, filling most of the frame, from ~15 different
 tilts and positions (include the corners of the frame). Writes camera_calib.npz.
 """
 import argparse
@@ -14,8 +14,8 @@ import glob
 import cv2
 import numpy as np
 
-from bolt_sizer.board import find_corners
-from bolt_sizer.camera import open_camera, draw_lines
+from resistor_reader.board import find_corners
+from resistor_reader.camera import open_camera, draw_lines
 
 
 def calibrate(frames, out):
